@@ -1,0 +1,154 @@
+/* مساعدي proxy — holds the Gemini key server-side so the page carries no secret.
+   POST {messages:[{role, content}]} where content is a string or an OpenAI-style array
+   with image_url data URLs. Streams back OpenAI-style SSE frames. */
+
+const CHAIN = ['gemini-3.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash', 'gemini-3.1-flash-lite'];
+const ALLOW_ORIGIN = 'https://hdgshn.github.io';
+
+function cors(res) {
+  res.setHeader('Access-Control-Allow-Origin', ALLOW_ORIGIN);
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'content-type');
+  res.setHeader('Access-Control-Max-Age', '86400');
+}
+
+function toContents(messages) {
+  const out = [];
+  for (const m of messages) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'system')) continue;
+    if (m.role === 'system') continue;
+    const parts = [];
+    const content = m.content;
+    if (typeof content === 'string') {
+      if (content) parts.push({ text: content });
+    } else if (Array.isArray(content)) {
+      for (const p of content) {
+        if (!p) continue;
+        if (p.type === 'text' && p.text) parts.push({ text: p.text });
+        else if (p.type === 'image_url' && p.image_url && p.image_url.url) {
+          const mm = /^data:([^;]+);base64,(.*)$/.exec(p.image_url.url);
+          if (mm) parts.push({ inline_data: { mime_type: mm[1], data: mm[2] } });
+        }
+      }
+    }
+    if (parts.length) out.push({ role: m.role === 'assistant' ? 'model' : 'user', parts });
+  }
+  return out;
+}
+
+function systemText(messages) {
+  const s = messages.find((m) => m && m.role === 'system' && typeof m.content === 'string');
+  return s ? s.content : undefined;
+}
+
+export default async function handler(req, res) {
+  cors(res);
+  if (req.method === 'OPTIONS') { res.status(204).end(); return; }
+  if (req.method !== 'POST') { res.status(405).json({ error: 'method not allowed' }); return; }
+
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) { res.status(500).json({ error: 'server is missing its key' }); return; }
+
+  let body = req.body;
+  if (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = null; } }
+  if (!body || !Array.isArray(body.messages)) { res.status(400).json({ error: 'bad request body' }); return; }
+
+  const payload = {
+    contents: toContents(body.messages),
+    generationConfig: { temperature: 0.85, maxOutputTokens: 8192, thinkingConfig: { thinkingBudget: 0 } }
+  };
+  const sys = systemText(body.messages);
+  if (sys) payload.systemInstruction = { parts: [{ text: sys }] };
+  if (!payload.contents.length) { res.status(400).json({ error: 'no messages' }); return; }
+
+  // same chain as the page: a 503 on one model is invisible to the client
+  let upstream = null;
+  let lastStatus = 0;
+  for (const model of CHAIN) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        upstream = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+          { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(payload) }
+        );
+      } catch (e) {
+        upstream = null;
+        lastStatus = 0;
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+      if (upstream.ok) break;
+      lastStatus = upstream.status;
+      if (![429, 500, 502, 503, 504].includes(upstream.status)) break;
+      await new Promise((r) => setTimeout(r, 700));
+    }
+    if (upstream && upstream.ok) break;
+    upstream = null;
+  }
+  if (!upstream) {
+    const status = lastStatus === 429 ? 429 : 503;
+    res.status(status);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.end(JSON.stringify({
+      error: status === 429
+        ? { code: 'quota', message: 'وصلنا لحد الطلبات المجانية دلوقتي — استنى شوية وجرب تاني.' }
+        : { code: 'upstream', message: 'السيرفر مش راد دلوقتي — جرب تاني.' }
+    }));
+    return;
+  }
+
+  if (!upstream.ok) {
+    let raw = '';
+    try { raw = await upstream.text(); } catch (e) {}
+    const status = upstream.status === 429 ? 429 : upstream.status;
+    res.status(status);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.end(JSON.stringify({
+      error: status === 429
+        ? { code: 'quota', message: 'وصلنا لحد الطلبات المجانية دلوقتي — استنى شوية وجرب تاني.' }
+        : { code: 'upstream', message: 'السيرفر مش راد دلوقتي — جرب تاني.' }
+    }));
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+
+  const reader = upstream.body.getReader();
+  const dec = new TextDecoder('utf-8');
+  let buf = '';
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        if (line.indexOf('data:') !== 0) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') continue;
+        let obj;
+        try { obj = JSON.parse(data); } catch (e) { continue; }
+        const cand = obj && obj.candidates && obj.candidates[0];
+        const parts = (cand && cand.content && cand.content.parts) || [];
+        const text = parts.map((p) => p.text || '').join('');
+        const finish = cand && cand.finishReason;
+        if (text) {
+          res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\n\n');
+        }
+        if (finish) {
+          res.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: finish === 'MAX_TOKENS' ? 'length' : 'stop' }] }) + '\n\n');
+        }
+      }
+    }
+    res.write('data: [DONE]\n\n');
+  } catch (e) {
+    try { res.write('data: ' + JSON.stringify({ error: { message: 'stream broke' } }) + '\n\n'); } catch (e2) {}
+  }
+  res.end();
+}
+
+export const config = { api: { bodyParser: { sizeLimit: '8mb' } } };
