@@ -41,6 +41,17 @@ function systemText(messages) {
   return s ? s.content : undefined;
 }
 
+/* الساعة الحقيقية: الموديل مالوش ساعة، فبنحط التاريخ والوقت بتوقيت القاهرة في كل طلب. */
+function nowLine() {
+  const now = new Date();
+  const tz = 'Africa/Cairo';
+  const weekday = new Intl.DateTimeFormat('ar-EG', { timeZone: tz, weekday: 'long' }).format(now);
+  const date = new Intl.DateTimeFormat('ar-EG', { timeZone: tz, day: 'numeric', month: 'long', year: 'numeric' }).format(now);
+  const time = new Intl.DateTimeFormat('ar-EG', { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: true }).format(now);
+  return `النهاردة ${weekday} ${date}، الساعة ${time} بتوقيت القاهرة. استخدم التاريخ والوقت دول في أي رد محتاجهم، ومتخترعش تاريخ تاني. ` +
+         'ومعلومة مهمة: معرفتك بتتوقف عند وقت معين ومش بتقدر تفتح النت، فلو حد سألك عن حاجة حديثة أو حاجة مش متأكد منها، قول إنك مش عارف أو إنك مش متأكد بدل ما تخترع تاريخ أو سعر أو اسم أو حادثة.';
+}
+
 export default async function handler(req, res) {
   cors(res);
   if (req.method === 'OPTIONS') { res.status(204).end(); return; }
@@ -58,7 +69,8 @@ export default async function handler(req, res) {
     generationConfig: { temperature: 0.85, maxOutputTokens: 8192, thinkingConfig: { thinkingBudget: 0 } }
   };
   const sys = systemText(body.messages);
-  if (sys) payload.systemInstruction = { parts: [{ text: sys }] };
+  const head = nowLine();
+  payload.systemInstruction = { parts: [{ text: head + (sys ? '\n\n' + sys : '') }] };
   if (!payload.contents.length) { res.status(400).json({ error: 'no messages' }); return; }
 
   // same chain as the page: a 503 on one model is invisible to the client
