@@ -3,6 +3,12 @@
    with image_url data URLs. Streams back OpenAI-style SSE frames. */
 
 const CHAIN = ['gemini-3.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash', 'gemini-3.1-flash-lite'];
+
+/* موديل ضرب 429 أو 404؟ سجّله شوية ونطّيه — عشان كل طلب ميعيدش المحاولة على موديل مقفول */
+const cool = new Map();
+const COOL_MS = 10 * 60 * 1000;
+function isCooling(m) { const t = cool.get(m); return t && Date.now() - t < COOL_MS; }
+function markCool(m) { cool.set(m, Date.now()); }
 const ALLOW_ORIGIN = 'https://hdgshn.github.io';
 
 function cors(res) {
@@ -77,6 +83,7 @@ export default async function handler(req, res) {
   let upstream = null;
   let lastStatus = 0;
   for (const model of CHAIN) {
+    if (isCooling(model) && CHAIN.length > 1) continue;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         upstream = await fetch(
@@ -91,6 +98,7 @@ export default async function handler(req, res) {
       }
       if (upstream.ok) break;
       lastStatus = upstream.status;
+      if (upstream.status === 429 || upstream.status === 404) { markCool(model); break; }   // مقفول: نطّي الموديل على طول
       if (![429, 500, 502, 503, 504].includes(upstream.status)) break;
       await new Promise((r) => setTimeout(r, 700));
     }
