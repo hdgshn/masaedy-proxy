@@ -11,10 +11,53 @@ function isCooling(m) { const t = cool.get(m); return t && Date.now() - t < COOL
 function markCool(m) { cool.set(m, Date.now()); }
 const ALLOW_ORIGIN = 'https://hdgshn.github.io';
 
+
+/* ---------- حماية خفيفة: توكن العميل + حد أقصى للطلبات + سقف للحجم ---------- */
+const CLIENT_TAG = 'msd-9deaa5a94eb14e25b03ded04';
+const ORIGIN = 'https://hdgshn.github.io';
+const LIMIT = 40;                 // طلب في الساعة لكل IP للعميل الشرعي
+const LIMIT_STALE = 15;           // لو الصفحة نسخة قديمة (من غير الهيدر) نحسبها بحصة أضيق
+const MAX_BODY = 3.5 * 1024 * 1024;
+const hits = new Map();
+
+function ipOf(req) {
+  const f = req.headers['x-forwarded-for'] || '';
+  return String(f).split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
+}
+
+function bucket(ip, key) {
+  const now = Date.now();
+  const k = ip + '|' + key;
+  const cur = hits.get(k);
+  if (!cur || now - cur.start > 3600 * 1000) { hits.set(k, { start: now, n: 1 }); return 1; }
+  cur.n += 1;
+  return cur.n;
+}
+
+/* بيرجع null لو الطلب مسموح، أو {status, msg} لو مرفوض */
+function gate(req, key, extraLimit) {
+  const tag = String(req.headers['x-masaedy-client'] || '');
+  const origin = String(req.headers.origin || '');
+  const ip = ipOf(req);
+  if (tag !== CLIENT_TAG) {
+    if (origin !== ORIGIN) return { status: 403, msg: 'الطلب ده مش من التطبيق.' };
+    if (bucket(ip, key + ':stale') > LIMIT_STALE) return { status: 429, msg: 'طلبات كتير أوي من الجهاز ده. استنى شوية وجرب تاني.' };
+    return null;
+  }
+  const cap = extraLimit || LIMIT;
+  if (bucket(ip, key) > cap) return { status: 429, msg: 'وصلت لحد الطلبات المسموح في الساعة. استنى شوية وجرب تاني.' };
+  return null;
+}
+
+function tooBig(req) {
+  const len = Number(req.headers['content-length'] || 0);
+  return len > MAX_BODY;
+}
+
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', ALLOW_ORIGIN);
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'content-type');
+  res.setHeader('Access-Control-Allow-Headers', 'content-type, x-masaedy-client');
   res.setHeader('Access-Control-Max-Age', '86400');
 }
 
@@ -65,6 +108,10 @@ export default async function handler(req, res) {
   if (req.method === 'OPTIONS') { res.status(204).end(); return; }
   if (req.method !== 'POST') { res.status(405).json({ error: 'method not allowed' }); return; }
 
+  const deny = gate(req, 'chat');
+  if (deny) { res.status(deny.status).json({ error: deny.msg }); return; }
+  if (tooBig(req)) { res.status(413).json({ error: 'الطلب كبير أوي.' }); return; }
+
   const key = process.env.GEMINI_API_KEY;
   if (!key) { res.status(500).json({ error: 'server is missing its key' }); return; }
 
@@ -74,7 +121,7 @@ export default async function handler(req, res) {
 
   const payload = {
     contents: toContents(body.messages),
-    generationConfig: { temperature: 0.85, maxOutputTokens: 8192, thinkingConfig: { thinkingBudget: 0 } }
+    generationConfig: { temperature: 0.85, maxOutputTokens: 4096, thinkingConfig: { thinkingBudget: 0 } }
   };
   const sys = systemText(body.messages);
   const head = nowLine();
